@@ -1,0 +1,14 @@
+{
+"name": "pcdg-shift-push-server",
+"version": "1.0.0",
+"description": "Web Push Notification Server for Lịch Làm Việc P. Chiết – Đóng Gói",
+"main": "push_server.js",
+"scripts": {
+"start": "node push_server.js"
+},
+"dependencies": {
+"cors": "^2.8.5",
+"express": "^4.21.2",
+"web-push": "^3.6.7"
+}
+}
