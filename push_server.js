@@ -3,6 +3,7 @@
 const express = require("express");
 const cors = require("cors");
 const webpush = require("web-push");
+const crypto = require("crypto");
 const fs = require("fs");
 const path = require("path");
 
@@ -24,17 +25,59 @@ if (!fs.existsSync(DATA_DIR)) {
  * Chuẩn hóa khóa VAPID để loại bỏ khoảng trắng, xuống dòng hoặc ký tự thừa
  */
 function normalizeVapidKey(key) {
-    return String(key || "").replace(/\s+/g, "").trim();
+    return String(key || "").replace(/[^A-Za-z0-9\-_]/g, "").trim();
 }
 
 /**
- * Kiểm tra xem cặp khóa VAPID hiện tại có thể ký token hợp lệ hay không
+ * Chuyển chuỗi base64url sang Buffer
+ */
+function base64UrlToBuffer(str) {
+    const clean = normalizeVapidKey(str);
+    const pad = "=".repeat((4 - (clean.length % 4)) % 4);
+    const b64 = (clean + pad).replace(/-/g, "+").replace(/_/g, "/");
+    return Buffer.from(b64, "base64");
+}
+
+/**
+ * Chuyển Buffer sang chuỗi base64url chuẩn RFC 7515 / Web Push
+ */
+function bufferToBase64Url(buf) {
+    return Buffer.from(buf)
+        .toString("base64")
+        .replace(/\+/g, "-")
+        .replace(/\//g, "_")
+        .replace(/=+$/g, "");
+}
+
+/**
+ * Tạo cặp khóa VAPID prime256v1 (P-256) chuẩn 100% cho Web Push & Apple Push (APNs)
+ * Public key: uncompressed point 65 bytes (0x04 || X(32) || Y(32)) -> 87-88 ký tự base64url
+ * Private key: scalar D 32 bytes -> 43 ký tự base64url
+ */
+function generateStrictVapidKeys() {
+    const ecdh = crypto.createECDH("prime256v1");
+    ecdh.generateKeys();
+    const pubRaw = ecdh.getPublicKey(null, "uncompressed");
+    const privRaw = ecdh.getPrivateKey(null);
+    return {
+        publicKey: bufferToBase64Url(pubRaw),
+        privateKey: bufferToBase64Url(privRaw)
+    };
+}
+
+/**
+ * Kiểm tra xem cặp khóa VAPID hiện tại có đúng độ dài chuẩn P-256 và ký token hợp lệ hay không
  */
 function isValidVapidPair(publicKey, privateKey, subject) {
     const pub = normalizeVapidKey(publicKey);
     const priv = normalizeVapidKey(privateKey);
     if (!pub || !priv) return false;
     try {
+        const pubBuf = base64UrlToBuffer(pub);
+        const privBuf = base64UrlToBuffer(priv);
+        if (pubBuf.length !== 65 || pubBuf[0] !== 0x04) return false;
+        if (privBuf.length !== 32) return false;
+
         const headers = webpush.getVapidHeaders(
             "https://web.push.apple.com",
             subject || "mailto:admin@chietdonggoi.local",
@@ -42,7 +85,7 @@ function isValidVapidPair(publicKey, privateKey, subject) {
             priv,
             "aes128gcm"
         );
-        return Boolean(headers && headers.Authorization);
+        return Boolean(headers && headers.Authorization && headers.Authorization.startsWith("vapid t="));
     } catch (e) {
         return false;
     }
@@ -54,7 +97,8 @@ function isValidVapidPair(publicKey, privateKey, subject) {
 function loadOrCreateVapidKeys(forceRegenerate = false) {
     const envPub = normalizeVapidKey(process.env.VAPID_PUBLIC_KEY);
     const envPriv = normalizeVapidKey(process.env.VAPID_PRIVATE_KEY);
-    const subject = (process.env.VAPID_SUBJECT || "mailto:admin@chietdonggoi.local").trim();
+    const rawSub = String(process.env.VAPID_SUBJECT || "mailto:admin@chietdonggoi.local").trim();
+    const subject = rawSub.startsWith("mailto:") || rawSub.startsWith("https://") ? rawSub : ("mailto:" + rawSub);
 
     if (!forceRegenerate && envPub && envPriv && isValidVapidPair(envPub, envPriv, subject)) {
         return { publicKey: envPub, privateKey: envPriv, subject };
@@ -66,7 +110,11 @@ function loadOrCreateVapidKeys(forceRegenerate = false) {
             if (parsed && parsed.publicKey && parsed.privateKey) {
                 const candidatePub = normalizeVapidKey(parsed.publicKey);
                 const candidatePriv = normalizeVapidKey(parsed.privateKey);
-                const candidateSub = (parsed.subject || subject).trim();
+                const rawCandSub = String(parsed.subject || subject).trim();
+                const candidateSub = rawCandSub.startsWith("mailto:") || rawCandSub.startsWith("https://")
+                    ? rawCandSub
+                    : ("mailto:" + rawCandSub);
+
                 if (isValidVapidPair(candidatePub, candidatePriv, candidateSub)) {
                     return {
                         publicKey: candidatePub,
@@ -80,10 +128,10 @@ function loadOrCreateVapidKeys(forceRegenerate = false) {
         }
     }
 
-    const generated = webpush.generateVAPIDKeys();
+    const generated = generateStrictVapidKeys();
     const record = {
-        publicKey: normalizeVapidKey(generated.publicKey),
-        privateKey: normalizeVapidKey(generated.privateKey),
+        publicKey: generated.publicKey,
+        privateKey: generated.privateKey,
         subject
     };
     fs.writeFileSync(VAPID_FILE, JSON.stringify(record, null, 2), "utf8");
@@ -142,15 +190,10 @@ app.get("/api/vapid-public-key", (req, res) => {
 // Ép tạo lại cặp khóa VAPID sạch nếu gặp BadJwtToken
 app.get("/api/reset-vapid", (req, res) => {
     try {
-        vapidConfig = loadOrCreateVapidKeys(true);
-        webpush.setVapidDetails(
-            vapidConfig.subject,
-            vapidConfig.publicKey,
-            vapidConfig.privateKey
-        );
+        vapidConfig = rotateVapidConfig();
         return res.json({
             ok: true,
-            message: "Đã tạo mới cặp khóa VAPID hợp lệ. Hãy bấm '🔔 Bật thông báo' lại trên điện thoại.",
+            message: "Đã tạo mới cặp khóa VAPID chuẩn P-256. Hãy bấm '🔔 Bật thông báo' lại trên điện thoại.",
             publicKey: vapidConfig.publicKey
         });
     } catch (err) {
