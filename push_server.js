@@ -55,30 +55,33 @@ function loadOrCreateVapidKeys() {
 }
 
 const vapidConfig = loadOrCreateVapidKeys();
-try {
-    webpush.setVapidDetails(
-        vapidConfig.subject,
-        vapidConfig.publicKey,
-        vapidConfig.privateKey
-    );
-} catch (vapidErr) {
-    console.error("VAPID hiện tại không hợp lệ, tạo lại cặp khóa mới:", vapidErr.message);
-    const freshKeys = webpush.generateVAPIDKeys();
-    vapidConfig.publicKey = freshKeys.publicKey;
-    vapidConfig.privateKey = freshKeys.privateKey;
-    try {
-        fs.writeFileSync(VAPID_FILE, JSON.stringify(vapidConfig, null, 2), "utf8");
-    } catch (e) {}
-    webpush.setVapidDetails(
-        vapidConfig.subject,
-        vapidConfig.publicKey,
-        vapidConfig.privateKey
-    );
-}
+webpush.setVapidDetails(
+    vapidConfig.subject,
+    vapidConfig.publicKey,
+    vapidConfig.privateKey
+);
 
 /**
  * Đọc / Lưu danh sách subscription của các điện thoại và máy tính
  */
+function readSubscriptions() {
+    if (!fs.existsSync(SUBS_FILE)) return [];
+    try {
+        const raw = fs.readFileSync(SUBS_FILE, "utf8");
+        const list = JSON.parse(raw);
+        return Array.isArray(list) ? list : [];
+    } catch (err) {
+        console.error("Lỗi đọc subscriptions.json:", err.message);
+        return [];
+    }
+}
+
+function writeSubscriptions(list) {
+    fs.writeFileSync(SUBS_FILE, JSON.stringify(list, null, 2), "utf8");
+}
+
+// Trang kiểm tra trạng thái máy chủ
+app.get("/", (req, res) => {
     const subs = readSubscriptions();
     res.json({
         service: "P. Chiết – Đóng Gói Web Push Server",
@@ -186,15 +189,7 @@ app.post("/api/notify", async (req, res) => {
                 }
 
                 try {
-                    await webpush.sendNotification(item.subscription, payload, {
-                        TTL: 3600,
-                        urgency: "high",
-                        vapidDetails: {
-                            subject: vapidConfig.subject,
-                            publicKey: vapidConfig.publicKey,
-                            privateKey: vapidConfig.privateKey
-                        }
-                    });
+                    await webpush.sendNotification(item.subscription, payload, { TTL: 3600, urgency: "high" });
                     sentCount++;
                     activeSubs.push(item);
                 } catch (err) {
@@ -248,15 +243,7 @@ app.get("/api/test-push", async (req, res) => {
         await Promise.all(
             allSubs.map(async (item) => {
                 try {
-                    await webpush.sendNotification(item.subscription, payload, {
-                        TTL: 3600,
-                        urgency: "high",
-                        vapidDetails: {
-                            subject: vapidConfig.subject,
-                            publicKey: vapidConfig.publicKey,
-                            privateKey: vapidConfig.privateKey
-                        }
-                    });
+                    await webpush.sendNotification(item.subscription, payload, { TTL: 3600, urgency: "high" });
                     sentCount++;
                     activeSubs.push(item);
                 } catch (err) {
