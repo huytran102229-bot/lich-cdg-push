@@ -20,47 +20,6 @@ if (!fs.existsSync(DATA_DIR)) {
     fs.mkdirSync(DATA_DIR, { recursive: true });
 }
 
-function loadOrCreateVapidKeys() {
-    const envPub = process.env.VAPID_PUBLIC_KEY;
-    const envPriv = process.env.VAPID_PRIVATE_KEY;
-    const subject = process.env.VAPID_SUBJECT || "mailto:admin@chietdonggoi.local";
-
-    if (envPub && envPriv) {
-        return { publicKey: envPub, privateKey: envPriv, subject };
-    }
-
-    if (fs.existsSync(VAPID_FILE)) {
-        try {
-            const parsed = JSON.parse(fs.readFileSync(VAPID_FILE, "utf8"));
-            if (parsed && parsed.publicKey && parsed.privateKey) {
-                return {
-                    publicKey: parsed.publicKey,
-                    privateKey: parsed.privateKey,
-                    subject: parsed.subject || subject
-                };
-            }
-        } catch (err) {
-            console.error("Lỗi đọc vapid.json, sẽ tạo mới:", err.message);
-        }
-    }
-
-    const generated = webpush.generateVAPIDKeys();
-    const record = {
-        publicKey: generated.publicKey,
-        privateKey: generated.privateKey,
-        subject
-    };
-    fs.writeFileSync(VAPID_FILE, JSON.stringify(record, null, 2), "utf8");
-    return record;
-}
-
-const vapidConfig = loadOrCreateVapidKeys();
-webpush.setVapidDetails(
-    vapidConfig.subject,
-    vapidConfig.publicKey,
-    vapidConfig.privateKey
-);
-
 /**
  * Kiểm tra xem cặp khóa VAPID hiện tại có thể ký token hợp lệ hay không
  */
