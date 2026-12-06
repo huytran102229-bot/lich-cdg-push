@@ -22,33 +22,16 @@ app.post("/api/notify", async (req, res) => {
         });
 
         let sentCount = 0;
-        const activeSubs = [];
-
-        await Promise.all(
-// ... existing code ...
-        return res.status(500).json({ ok: false, message: "Lỗi máy chủ khi gửi thông báo đẩy." });
-    }
-});
-
-// Route kiểm tra gửi Push trực tiếp trên trình duyệt: /api/test-push
-app.get("/api/test-push", async (req, res) => {
-    try {
-        const allSubs = readSubscriptions();
-        if (!allSubs.length) {
-            return res.json({ ok: false, message: "Chưa có thiết bị nào đăng ký trên máy chủ (total = 0)." });
-        }
-        const payload = JSON.stringify({
-            title: "Thử thông báo P. Chiết – Đóng Gói",
-            body: "Kết nối đẩy thông báo tới iPhone/Android thành công!",
-            url: "/",
-            tag: "pcdg_test_push",
-            sentAt: Date.now()
-        });
-        let sentCount = 0;
         const errors = [];
         const activeSubs = [];
+
         await Promise.all(
             allSubs.map(async (item) => {
+                if (!targets.includes(item)) {
+                    activeSubs.push(item);
+                    return;
+                }
+
                 try {
                     await webpush.sendNotification(item.subscription, payload, { TTL: 3600, urgency: "high" });
                     sentCount++;
@@ -60,16 +43,20 @@ app.get("/api/test-push", async (req, res) => {
                         statusCode: statusCode || 0,
                         detail: (err && err.body) || (err && err.message) || "Unknown error"
                     });
-                    if (statusCode !== 404 && statusCode !== 410) activeSubs.push(item);
+                    if (statusCode !== 404 && statusCode !== 410) {
+                        activeSubs.push(item);
+                    }
                 }
             })
         );
+
         writeSubscriptions(activeSubs);
 
         return res.json({
             ok: true,
             sentCount,
-            remainingDevices: activeSubs.length
+            remainingDevices: activeSubs.length,
+            errors
         });
     } catch (err) {
         console.error("Lỗi /api/notify:", err);
@@ -84,6 +71,7 @@ app.get("/api/test-push", async (req, res) => {
         if (!allSubs.length) {
             return res.json({ ok: false, message: "Chưa có thiết bị nào đăng ký trên máy chủ (total = 0)." });
         }
+
         const payload = JSON.stringify({
             title: "Thử thông báo P. Chiết – Đóng Gói",
             body: "Kết nối đẩy thông báo tới iPhone/Android thành công!",
@@ -91,9 +79,11 @@ app.get("/api/test-push", async (req, res) => {
             tag: "pcdg_test_push",
             sentAt: Date.now()
         });
+
         let sentCount = 0;
         const errors = [];
         const activeSubs = [];
+
         await Promise.all(
             allSubs.map(async (item) => {
                 try {
@@ -107,12 +97,22 @@ app.get("/api/test-push", async (req, res) => {
                         statusCode: statusCode || 0,
                         detail: (err && err.body) || (err && err.message) || "Unknown error"
                     });
-                    if (statusCode !== 404 && statusCode !== 410) activeSubs.push(item);
+                    if (statusCode !== 404 && statusCode !== 410) {
+                        activeSubs.push(item);
+                    }
                 }
             })
         );
+
         writeSubscriptions(activeSubs);
         return res.json({ ok: true, sentCount, totalTried: allSubs.length, errors });
+    } catch (err) {
+        return res.status(500).json({ ok: false, message: err.message });
+    }
+});
+
+app.listen(PORT, () => {
+    console.log("==========================================================");
     } catch (err) {
         return res.status(500).json({ ok: false, message: err.message });
     }
