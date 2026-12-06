@@ -1,3 +1,83 @@
+// ... existing code ...
+function writeSubscriptions(list) {
+    fs.writeFileSync(SUBS_FILE, JSON.stringify(list, null, 2), "utf8");
+}
+
+// Trang kiểm tra trạng thái máy chủ
+app.get("/", (req, res) => {
+    const subs = readSubscriptions();
+    res.json({
+        service: "P. Chiết – Đóng Gói Web Push Server",
+        status: "running",
+        subscribedDevices: subs.length,
+        timestamp: new Date().toISOString()
+    });
+});
+
+// Lấy VAPID Public Key cho client đăng ký Web Push
+app.get("/api/vapid-public-key", (req, res) => {
+    res.json({ publicKey: vapidConfig.publicKey });
+});
+
+// Đăng ký thiết bị nhận thông báo đẩy
+app.post("/api/subscribe", (req, res) => {
+    try {
+        const { subscription, roomId, userName, deviceLabel } = req.body || {};
+        if (!subscription || !subscription.endpoint || !subscription.keys) {
+            return res.status(400).json({ ok: false, message: "Subscription không hợp lệ." });
+        }
+
+        const subs = readSubscriptions();
+        const normalizedRoom = (roomId || "p-chiet-dong-goi-main").trim();
+        const nowIso = new Date().toISOString();
+
+        const entry = {
+            subscription,
+            roomId: normalizedRoom,
+            userName: userName || "Thành viên",
+            deviceLabel: deviceLabel || "Thiết bị",
+            updatedAt: nowIso
+        };
+
+        const existingIdx = subs.findIndex(
+            (item) => item.subscription && item.subscription.endpoint === subscription.endpoint
+        );
+
+        if (existingIdx !== -1) {
+            subs[existingIdx] = entry;
+        } else {
+            subs.push(entry);
+        }
+
+        writeSubscriptions(subs);
+        return res.json({
+            ok: true,
+            message: "Đã đăng ký nhận thông báo đẩy thành công.",
+            totalDevices: subs.length
+        });
+    } catch (err) {
+        console.error("Lỗi /api/subscribe:", err);
+        return res.status(500).json({ ok: false, message: "Lỗi máy chủ khi lưu thiết bị." });
+    }
+});
+
+// Hủy đăng ký thiết bị
+app.post("/api/unsubscribe", (req, res) => {
+    try {
+        const { endpoint } = req.body || {};
+        if (!endpoint) {
+            return res.status(400).json({ ok: false, message: "Thiếu endpoint." });
+        }
+        const subs = readSubscriptions().filter(
+            (item) => item.subscription && item.subscription.endpoint !== endpoint
+        );
+        writeSubscriptions(subs);
+        return res.json({ ok: true, totalDevices: subs.length });
+    } catch (err) {
+        return res.status(500).json({ ok: false, message: "Lỗi hủy đăng ký." });
+    }
+});
+
 // Gửi thông báo đẩy tới các thiết bị khi có thay đổi lịch / đơn nghỉ & đổi ca
 app.post("/api/notify", async (req, res) => {
     try {
@@ -8,10 +88,9 @@ app.post("/api/notify", async (req, res) => {
 
         const targetRoom = (roomId || "").trim();
         const allSubs = readSubscriptions();
-        const roomMatched = targetRoom
+        const targets = targetRoom
             ? allSubs.filter((item) => !item.roomId || item.roomId === targetRoom)
             : allSubs;
-        const targets = roomMatched.length > 0 ? roomMatched : allSubs;
 
         const payload = JSON.stringify({
             title: title || "Cập nhật Lịch Làm Việc P. Chiết – Đóng Gói",
