@@ -113,10 +113,7 @@ app.get("/api/test-push", async (req, res) => {
 
 app.listen(PORT, () => {
     console.log("==========================================================");
-    } catch (err) {
-        return res.status(500).json({ ok: false, message: err.message });
-    }
-});
-
-app.listen(PORT, () => {
+    console.log(`Máy chủ đẩy thông báo đang chạy tại: http://localhost:${PORT}`);
+    console.log("VAPID Public Key:", vapidConfig.publicKey);
     console.log("==========================================================");
+});
