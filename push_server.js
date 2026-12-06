@@ -21,16 +21,25 @@ if (!fs.existsSync(DATA_DIR)) {
 }
 
 /**
+ * Chuẩn hóa khóa VAPID để loại bỏ khoảng trắng, xuống dòng hoặc ký tự thừa
+ */
+function normalizeVapidKey(key) {
+    return String(key || "").replace(/\s+/g, "").trim();
+}
+
+/**
  * Kiểm tra xem cặp khóa VAPID hiện tại có thể ký token hợp lệ hay không
  */
 function isValidVapidPair(publicKey, privateKey, subject) {
-    if (!publicKey || !privateKey) return false;
+    const pub = normalizeVapidKey(publicKey);
+    const priv = normalizeVapidKey(privateKey);
+    if (!pub || !priv) return false;
     try {
         const headers = webpush.getVapidHeaders(
             "https://web.push.apple.com",
             subject || "mailto:admin@chietdonggoi.local",
-            publicKey,
-            privateKey,
+            pub,
+            priv,
             "aes128gcm"
         );
         return Boolean(headers && headers.Authorization);
@@ -43,8 +52,8 @@ function isValidVapidPair(publicKey, privateKey, subject) {
  * Khởi tạo hoặc đọc cặp khóa VAPID (có thể truyền qua biến môi trường VAPID_PUBLIC_KEY / VAPID_PRIVATE_KEY)
  */
 function loadOrCreateVapidKeys(forceRegenerate = false) {
-    const envPub = (process.env.VAPID_PUBLIC_KEY || "").trim();
-    const envPriv = (process.env.VAPID_PRIVATE_KEY || "").trim();
+    const envPub = normalizeVapidKey(process.env.VAPID_PUBLIC_KEY);
+    const envPriv = normalizeVapidKey(process.env.VAPID_PRIVATE_KEY);
     const subject = (process.env.VAPID_SUBJECT || "mailto:admin@chietdonggoi.local").trim();
 
     if (!forceRegenerate && envPub && envPriv && isValidVapidPair(envPub, envPriv, subject)) {
@@ -55,11 +64,13 @@ function loadOrCreateVapidKeys(forceRegenerate = false) {
         try {
             const parsed = JSON.parse(fs.readFileSync(VAPID_FILE, "utf8"));
             if (parsed && parsed.publicKey && parsed.privateKey) {
+                const candidatePub = normalizeVapidKey(parsed.publicKey);
+                const candidatePriv = normalizeVapidKey(parsed.privateKey);
                 const candidateSub = (parsed.subject || subject).trim();
-                if (isValidVapidPair(parsed.publicKey, parsed.privateKey, candidateSub)) {
+                if (isValidVapidPair(candidatePub, candidatePriv, candidateSub)) {
                     return {
-                        publicKey: parsed.publicKey.trim(),
-                        privateKey: parsed.privateKey.trim(),
+                        publicKey: candidatePub,
+                        privateKey: candidatePriv,
                         subject: candidateSub
                     };
                 }
@@ -71,8 +82,8 @@ function loadOrCreateVapidKeys(forceRegenerate = false) {
 
     const generated = webpush.generateVAPIDKeys();
     const record = {
-        publicKey: generated.publicKey,
-        privateKey: generated.privateKey,
+        publicKey: normalizeVapidKey(generated.publicKey),
+        privateKey: normalizeVapidKey(generated.privateKey),
         subject
     };
     fs.writeFileSync(VAPID_FILE, JSON.stringify(record, null, 2), "utf8");
@@ -80,11 +91,18 @@ function loadOrCreateVapidKeys(forceRegenerate = false) {
 }
 
 let vapidConfig = loadOrCreateVapidKeys(false);
-webpush.setVapidDetails(
-    vapidConfig.subject,
-    vapidConfig.publicKey,
-    vapidConfig.privateKey
-);
+
+function applyVapidDetails(cfg) {
+    webpush.setVapidDetails(cfg.subject, cfg.publicKey, cfg.privateKey);
+}
+
+function rotateVapidConfig() {
+    vapidConfig = loadOrCreateVapidKeys(true);
+    applyVapidDetails(vapidConfig);
+    return vapidConfig;
+}
+
+applyVapidDetails(vapidConfig);
 
 /**
  * Đọc / Lưu danh sách subscription của các điện thoại và máy tính
@@ -207,6 +225,8 @@ app.post("/api/notify", async (req, res) => {
             return res.status(400).json({ ok: false, message: "Thiếu nội dung thông báo." });
         }
 
+        applyVapidDetails(vapidConfig);
+
         const targetRoom = (roomId || "").trim();
         const allSubs = readSubscriptions();
         const targets = targetRoom
@@ -233,7 +253,15 @@ app.post("/api/notify", async (req, res) => {
                 }
 
                 try {
-                    await webpush.sendNotification(item.subscription, payload, { TTL: 3600, urgency: "high" });
+                    await webpush.sendNotification(item.subscription, payload, {
+                        TTL: 3600,
+                        urgency: "high",
+                        vapidDetails: {
+                            subject: vapidConfig.subject,
+                            publicKey: vapidConfig.publicKey,
+                            privateKey: vapidConfig.privateKey
+                        }
+                    });
                     sentCount++;
                     activeSubs.push(item);
                 } catch (err) {
@@ -267,12 +295,7 @@ app.post("/api/notify", async (req, res) => {
 // Route kiểm tra gửi Push trực tiếp trên trình duyệt: /api/test-push
 app.get("/api/test-push", async (req, res) => {
     try {
-        // Đảm bảo vapidDetails luôn khớp cặp khóa hiện tại trước khi gửi
-        webpush.setVapidDetails(
-            vapidConfig.subject,
-            vapidConfig.publicKey,
-            vapidConfig.privateKey
-        );
+        applyVapidDetails(vapidConfig);
 
         const allSubs = readSubscriptions();
         if (!allSubs.length) {
@@ -287,40 +310,64 @@ app.get("/api/test-push", async (req, res) => {
             sentAt: Date.now()
         });
 
-        let sentCount = 0;
-        const errors = [];
-        const activeSubs = [];
+        async function sendBatch(currentCfg) {
+            let okCount = 0;
+            const errList = [];
+            const keptSubs = [];
 
-        await Promise.all(
-            allSubs.map(async (item) => {
-                try {
-                    await webpush.sendNotification(item.subscription, payload, {
-                        TTL: 3600,
-                        urgency: "high",
-                        vapidDetails: {
-                            subject: vapidConfig.subject,
-                            publicKey: vapidConfig.publicKey,
-                            privateKey: vapidConfig.privateKey
+            await Promise.all(
+                allSubs.map(async (item) => {
+                    try {
+                        await webpush.sendNotification(item.subscription, payload, {
+                            TTL: 3600,
+                            urgency: "high",
+                            vapidDetails: {
+                                subject: currentCfg.subject,
+                                publicKey: currentCfg.publicKey,
+                                privateKey: currentCfg.privateKey
+                            }
+                        });
+                        okCount++;
+                        keptSubs.push(item);
+                    } catch (err) {
+                        const statusCode = err && err.statusCode;
+                        errList.push({
+                            userName: item.userName,
+                            statusCode: statusCode || 0,
+                            detail: (err && err.body) || (err && err.message) || "Unknown error"
+                        });
+                        if (statusCode !== 404 && statusCode !== 410) {
+                            keptSubs.push(item);
                         }
-                    });
-                    sentCount++;
-                    activeSubs.push(item);
-                } catch (err) {
-                    const statusCode = err && err.statusCode;
-                    errors.push({
-                        userName: item.userName,
-                        statusCode: statusCode || 0,
-                        detail: (err && err.body) || (err && err.message) || "Unknown error"
-                    });
-                    if (statusCode !== 404 && statusCode !== 410) {
-                        activeSubs.push(item);
                     }
-                }
-            })
-        );
+                })
+            );
 
-        writeSubscriptions(activeSubs);
-        return res.json({ ok: true, sentCount, totalTried: allSubs.length, errors });
+            return { okCount, errList, keptSubs };
+        }
+
+        let result = await sendBatch(vapidConfig);
+        let rotated = false;
+
+        // Nếu bị BadJwtToken ở tất cả lần gửi, tự động xoay cặp khóa VAPID sạch và thử gửi lại 1 lần
+        if (
+            result.okCount === 0 &&
+            result.errList.length > 0 &&
+            result.errList.every((e) => e.statusCode === 403 && String(e.detail).includes("BadJwtToken"))
+        ) {
+            const freshCfg = rotateVapidConfig();
+            result = await sendBatch(freshCfg);
+            rotated = true;
+        }
+
+        writeSubscriptions(result.keptSubs);
+        return res.json({
+            ok: true,
+            sentCount: result.okCount,
+            totalTried: allSubs.length,
+            rotatedVapid: rotated,
+            errors: result.errList
+        });
     } catch (err) {
         return res.status(500).json({ ok: false, message: err.message });
     }
