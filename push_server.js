@@ -1,4 +1,3 @@
-// ... existing code ...
 // Gửi thông báo đẩy tới các thiết bị khi có thay đổi lịch / đơn nghỉ & đổi ca
 app.post("/api/notify", async (req, res) => {
     try {
@@ -121,4 +120,3 @@ app.get("/api/test-push", async (req, res) => {
 
 app.listen(PORT, () => {
     console.log("==========================================================");
-// ... existing code ...
