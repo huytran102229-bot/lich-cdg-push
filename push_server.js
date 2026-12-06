@@ -10,7 +10,6 @@ const path = require("path");
 const app = express();
 const PORT = process.env.PORT || 3000;
 
-// Đường dẫn lưu dữ liệu tạm của máy chủ (subscriptions và cặp khóa VAPID)
 const DATA_DIR = path.join(__dirname, "data");
 const SUBS_FILE = path.join(DATA_DIR, "subscriptions.json");
 const VAPID_FILE = path.join(DATA_DIR, "vapid.json");
@@ -18,21 +17,14 @@ const VAPID_FILE = path.join(DATA_DIR, "vapid.json");
 app.use(cors());
 app.use(express.json({ limit: "1mb" }));
 
-// Tạo thư mục data nếu chưa tồn tại
 if (!fs.existsSync(DATA_DIR)) {
     fs.mkdirSync(DATA_DIR, { recursive: true });
 }
 
-/**
- * Chuẩn hóa khóa VAPID base64url, loại bỏ khoảng trắng hoặc ký tự lạ
- */
 function normalizeVapidKey(key) {
     return String(key || "").replace(/[^A-Za-z0-9\-_]/g, "").trim();
 }
 
-/**
- * Chuyển chuỗi base64url sang Buffer
- */
 function base64UrlToBuffer(str) {
     const clean = normalizeVapidKey(str);
     const pad = "=".repeat((4 - (clean.length % 4)) % 4);
@@ -40,9 +32,6 @@ function base64UrlToBuffer(str) {
     return Buffer.from(b64, "base64");
 }
 
-/**
- * Chuyển Buffer sang chuỗi base64url chuẩn RFC 7515
- */
 function bufferToBase64Url(buf) {
     return Buffer.from(buf)
         .toString("base64")
@@ -51,9 +40,6 @@ function bufferToBase64Url(buf) {
         .replace(/=+$/g, "");
 }
 
-/**
- * Chuẩn hóa subject VAPID (Apple Web Push yêu cầu mailto: hoặc https:// hợp lệ)
- */
 function normalizeSubject(rawSubject) {
     const fallback = "mailto:support@lichcdg.com";
     const s = String(rawSubject || "").trim();
@@ -66,11 +52,6 @@ function normalizeSubject(rawSubject) {
     return "mailto:" + s;
 }
 
-/**
- * Tạo cặp khóa VAPID đường cong prime256v1 (P-256) chuẩn cho Web Push & APNs
- * - Public key: 65 bytes uncompressed point (0x04 || X(32) || Y(32))
- * - Private key: 32 bytes scalar D
- */
 function generateStrictVapidKeys() {
     const ecdh = crypto.createECDH("prime256v1");
     ecdh.generateKeys();
@@ -82,9 +63,6 @@ function generateStrictVapidKeys() {
     };
 }
 
-/**
- * Xác thực cặp khóa VAPID có đúng định dạng P-256 và ký được header VAPID hợp lệ
- */
 function isValidVapidPair(publicKey, privateKey, subject) {
     const pub = normalizeVapidKey(publicKey);
     const priv = normalizeVapidKey(privateKey);
@@ -113,9 +91,6 @@ function isValidVapidPair(publicKey, privateKey, subject) {
     }
 }
 
-/**
- * Tải cặp khóa VAPID từ biến môi trường / file hoặc tạo mới nếu chưa có / không hợp lệ
- */
 function loadOrCreateVapidKeys(forceRegenerate = false) {
     const subject = normalizeSubject(process.env.VAPID_SUBJECT);
 
@@ -172,9 +147,6 @@ function rotateVapidConfig() {
 
 applyVapidDetails(vapidConfig);
 
-/**
- * Đọc / ghi danh sách thiết bị đã đăng ký nhận Web Push
- */
 function readSubscriptions() {
     if (!fs.existsSync(SUBS_FILE)) return [];
     try {
@@ -195,9 +167,6 @@ function writeSubscriptions(list) {
     }
 }
 
-/**
- * Xác định audience (aud) chuẩn từ endpoint của từng thiết bị
- */
 function getEndpointOrigin(endpoint) {
     try {
         return new URL(String(endpoint || "")).origin;
@@ -206,10 +175,7 @@ function getEndpointOrigin(endpoint) {
     }
 }
 
-/**
- * Gửi thông báo tới một danh sách subscription với cấu hình VAPID cụ thể
- */
-async function sendToSubscriptions(items, payloadStr, cfg) {
+async function sendToSubscriptions(items, buildPayloadForItem, cfg) {
     let sentCount = 0;
     const errors = [];
     const expiredEndpoints = new Set();
@@ -226,6 +192,10 @@ async function sendToSubscriptions(items, payloadStr, cfg) {
                 cfg.privateKey,
                 "aes128gcm"
             );
+
+            const payloadStr = typeof buildPayloadForItem === "function"
+                ? buildPayloadForItem(item)
+                : String(buildPayloadForItem || "");
 
             try {
                 await webpush.sendNotification(item.subscription, payloadStr, {
@@ -259,7 +229,6 @@ async function sendToSubscriptions(items, payloadStr, cfg) {
     return { sentCount, errors, expiredEndpoints };
 }
 
-// Kiểm tra trạng thái máy chủ
 app.get("/", (req, res) => {
     const subs = readSubscriptions();
     res.json({
@@ -271,13 +240,11 @@ app.get("/", (req, res) => {
     });
 });
 
-// Trả về VAPID Public Key cho trình duyệt / PWA đăng ký Push
 app.get("/api/vapid-public-key", (req, res) => {
     applyVapidDetails(vapidConfig);
     res.json({ publicKey: vapidConfig.publicKey });
 });
 
-// Tạo lại cặp khóa VAPID sạch khi cần
 app.get("/api/reset-vapid", (req, res) => {
     try {
         const fresh = rotateVapidConfig();
@@ -291,7 +258,6 @@ app.get("/api/reset-vapid", (req, res) => {
     }
 });
 
-// Đăng ký thiết bị mới hoặc cập nhật subscription hiện có
 app.post("/api/subscribe", (req, res) => {
     try {
         const { subscription, roomId, userName, deviceLabel } = req.body || {};
@@ -305,6 +271,7 @@ app.post("/api/subscribe", (req, res) => {
             roomId: String(roomId || "p-chiet-dong-goi-main").trim(),
             userName: String(userName || "Thành viên").trim(),
             deviceLabel: String(deviceLabel || "Thiết bị").trim(),
+            unreadPushCount: 0,
             updatedAt: new Date().toISOString()
         };
 
@@ -312,6 +279,7 @@ app.post("/api/subscribe", (req, res) => {
             (item) => item && item.subscription && item.subscription.endpoint === subscription.endpoint
         );
         if (idx !== -1) {
+            entry.unreadPushCount = Number(subs[idx].unreadPushCount) || 0;
             subs[idx] = entry;
         } else {
             subs.push(entry);
@@ -329,7 +297,30 @@ app.post("/api/subscribe", (req, res) => {
     }
 });
 
-// Hủy đăng ký thiết bị
+// Đặt lại số thông báo chưa đọc trên icon app về 0 khi người dùng mở app
+app.post("/api/clear-badge", (req, res) => {
+    try {
+        const { endpoint, roomId } = req.body || {};
+        const subs = readSubscriptions();
+        let changed = false;
+
+        subs.forEach((item) => {
+            if (!item) return;
+            const matchEndpoint = endpoint && item.subscription && item.subscription.endpoint === endpoint;
+            const matchRoom = !endpoint && roomId && item.roomId === String(roomId).trim();
+            if (matchEndpoint || matchRoom) {
+                item.unreadPushCount = 0;
+                changed = true;
+            }
+        });
+
+        if (changed) writeSubscriptions(subs);
+        return res.json({ ok: true, unreadPushCount: 0 });
+    } catch (err) {
+        return res.status(500).json({ ok: false });
+    }
+});
+
 app.post("/api/unsubscribe", (req, res) => {
     try {
         const { endpoint } = req.body || {};
@@ -346,7 +337,6 @@ app.post("/api/unsubscribe", (req, res) => {
     }
 });
 
-// Gửi thông báo đẩy tới các thiết bị trong phòng
 app.post("/api/notify", async (req, res) => {
     try {
         const { title, body, roomId, url, tag } = req.body || {};
@@ -357,19 +347,30 @@ app.post("/api/notify", async (req, res) => {
         applyVapidDetails(vapidConfig);
         const allSubs = readSubscriptions();
         const targetRoom = String(roomId || "").trim();
-        const targets = targetRoom
-            ? allSubs.filter((item) => !item.roomId || item.roomId === targetRoom)
-            : allSubs;
+        const targetSet = new Set(
+            targetRoom
+                ? allSubs.filter((item) => !item.roomId || item.roomId === targetRoom)
+                : allSubs
+        );
 
-        const payloadStr = JSON.stringify({
-            title: title || "Cập nhật Lịch Làm Việc P. Chiết – Đóng Gói",
-            body: body || "Có thay đổi mới trên lịch làm việc.",
-            url: url || "./",
-            tag: tag || "pcdg_schedule_push",
-            sentAt: Date.now()
+        const targets = allSubs.filter((item) => targetSet.has(item));
+        targets.forEach((item) => {
+            item.unreadPushCount = (Number(item.unreadPushCount) || 0) + 1;
         });
 
-        const batch = await sendToSubscriptions(targets, payloadStr, vapidConfig);
+        const batch = await sendToSubscriptions(
+            targets,
+            (item) => JSON.stringify({
+                title: title || "Cập nhật Lịch Làm Việc P. Chiết – Đóng Gói",
+                body: body || "Có thay đổi mới trên lịch làm việc.",
+                url: url || "./",
+                tag: tag || "pcdg_schedule_push",
+                badgeCount: Number(item.unreadPushCount) || 1,
+                sentAt: Date.now()
+            }),
+            vapidConfig
+        );
+
         const keptSubs = allSubs.filter(
             (item) => !(item && item.subscription && batch.expiredEndpoints.has(item.subscription.endpoint))
         );
@@ -387,7 +388,6 @@ app.post("/api/notify", async (req, res) => {
     }
 });
 
-// Kiểm tra gửi thông báo đẩy trực tiếp qua trình duyệt
 app.get("/api/test-push", async (req, res) => {
     try {
         applyVapidDetails(vapidConfig);
@@ -399,15 +399,23 @@ app.get("/api/test-push", async (req, res) => {
             });
         }
 
-        const payloadStr = JSON.stringify({
-            title: "Thử thông báo P. Chiết – Đóng Gói",
-            body: "Kết nối đẩy thông báo tới điện thoại thành công!",
-            url: "./",
-            tag: "pcdg_test_push",
-            sentAt: Date.now()
+        allSubs.forEach((item) => {
+            item.unreadPushCount = (Number(item.unreadPushCount) || 0) + 1;
         });
 
-        const batch = await sendToSubscriptions(allSubs, payloadStr, vapidConfig);
+        const batch = await sendToSubscriptions(
+            allSubs,
+            (item) => JSON.stringify({
+                title: "Thử thông báo P. Chiết – Đóng Gói",
+                body: "Kết nối đẩy thông báo tới điện thoại thành công!",
+                url: "./",
+                tag: "pcdg_test_push",
+                badgeCount: Number(item.unreadPushCount) || 1,
+                sentAt: Date.now()
+            }),
+            vapidConfig
+        );
+
         const keptSubs = allSubs.filter(
             (item) => !(item && item.subscription && batch.expiredEndpoints.has(item.subscription.endpoint))
         );
