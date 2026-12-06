@@ -1,9 +1,82 @@
-// ... existing code ...
+"use strict";
+
+const express = require("express");
+const cors = require("cors");
+const webpush = require("web-push");
+const fs = require("fs");
+const path = require("path");
+
+const app = express();
+const PORT = process.env.PORT || 3000;
+
+const DATA_DIR = path.join(__dirname, "data");
+const SUBS_FILE = path.join(DATA_DIR, "subscriptions.json");
+const VAPID_FILE = path.join(DATA_DIR, "vapid.json");
+
+app.use(cors());
+app.use(express.json({ limit: "1mb" }));
+
+if (!fs.existsSync(DATA_DIR)) {
+    fs.mkdirSync(DATA_DIR, { recursive: true });
+}
+
+function loadOrCreateVapidKeys() {
+    const envPub = process.env.VAPID_PUBLIC_KEY;
+    const envPriv = process.env.VAPID_PRIVATE_KEY;
+    const subject = process.env.VAPID_SUBJECT || "mailto:admin@chietdonggoi.local";
+
+    if (envPub && envPriv) {
+        return { publicKey: envPub, privateKey: envPriv, subject };
+    }
+
+    if (fs.existsSync(VAPID_FILE)) {
+        try {
+            const parsed = JSON.parse(fs.readFileSync(VAPID_FILE, "utf8"));
+            if (parsed && parsed.publicKey && parsed.privateKey) {
+                return {
+                    publicKey: parsed.publicKey,
+                    privateKey: parsed.privateKey,
+                    subject: parsed.subject || subject
+                };
+            }
+        } catch (err) {
+            console.error("Lỗi đọc vapid.json, sẽ tạo mới:", err.message);
+        }
+    }
+
+    const generated = webpush.generateVAPIDKeys();
+    const record = {
+        publicKey: generated.publicKey,
+        privateKey: generated.privateKey,
+        subject
+    };
+    fs.writeFileSync(VAPID_FILE, JSON.stringify(record, null, 2), "utf8");
+    return record;
+}
+
+const vapidConfig = loadOrCreateVapidKeys();
+webpush.setVapidDetails(
+    vapidConfig.subject,
+    vapidConfig.publicKey,
+    vapidConfig.privateKey
+);
+
+function readSubscriptions() {
+    if (!fs.existsSync(SUBS_FILE)) return [];
+    try {
+        const raw = fs.readFileSync(SUBS_FILE, "utf8");
+        const list = JSON.parse(raw);
+        return Array.isArray(list) ? list : [];
+    } catch (err) {
+        console.error("Lỗi đọc subscriptions.json:", err.message);
+        return [];
+    }
+}
+
 function writeSubscriptions(list) {
     fs.writeFileSync(SUBS_FILE, JSON.stringify(list, null, 2), "utf8");
 }
 
-// Trang kiểm tra trạng thái máy chủ
 app.get("/", (req, res) => {
     const subs = readSubscriptions();
     res.json({
@@ -14,12 +87,10 @@ app.get("/", (req, res) => {
     });
 });
 
-// Lấy VAPID Public Key cho client đăng ký Web Push
 app.get("/api/vapid-public-key", (req, res) => {
     res.json({ publicKey: vapidConfig.publicKey });
 });
 
-// Đăng ký thiết bị nhận thông báo đẩy
 app.post("/api/subscribe", (req, res) => {
     try {
         const { subscription, roomId, userName, deviceLabel } = req.body || {};
@@ -61,7 +132,6 @@ app.post("/api/subscribe", (req, res) => {
     }
 });
 
-// Hủy đăng ký thiết bị
 app.post("/api/unsubscribe", (req, res) => {
     try {
         const { endpoint } = req.body || {};
@@ -78,7 +148,6 @@ app.post("/api/unsubscribe", (req, res) => {
     }
 });
 
-// Gửi thông báo đẩy tới các thiết bị khi có thay đổi lịch / đơn nghỉ & đổi ca
 app.post("/api/notify", async (req, res) => {
     try {
         const { title, body, roomId, url, tag } = req.body || {};
@@ -143,7 +212,6 @@ app.post("/api/notify", async (req, res) => {
     }
 });
 
-// Route kiểm tra gửi Push trực tiếp trên trình duyệt: /api/test-push
 app.get("/api/test-push", async (req, res) => {
     try {
         const allSubs = readSubscriptions();
