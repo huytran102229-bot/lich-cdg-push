@@ -55,29 +55,30 @@ function loadOrCreateVapidKeys() {
 }
 
 const vapidConfig = loadOrCreateVapidKeys();
-webpush.setVapidDetails(
-    vapidConfig.subject,
-    vapidConfig.publicKey,
-    vapidConfig.privateKey
-);
-
-function readSubscriptions() {
-    if (!fs.existsSync(SUBS_FILE)) return [];
+try {
+    webpush.setVapidDetails(
+        vapidConfig.subject,
+        vapidConfig.publicKey,
+        vapidConfig.privateKey
+    );
+} catch (vapidErr) {
+    console.error("VAPID hiện tại không hợp lệ, tạo lại cặp khóa mới:", vapidErr.message);
+    const freshKeys = webpush.generateVAPIDKeys();
+    vapidConfig.publicKey = freshKeys.publicKey;
+    vapidConfig.privateKey = freshKeys.privateKey;
     try {
-        const raw = fs.readFileSync(SUBS_FILE, "utf8");
-        const list = JSON.parse(raw);
-        return Array.isArray(list) ? list : [];
-    } catch (err) {
-        console.error("Lỗi đọc subscriptions.json:", err.message);
-        return [];
-    }
+        fs.writeFileSync(VAPID_FILE, JSON.stringify(vapidConfig, null, 2), "utf8");
+    } catch (e) {}
+    webpush.setVapidDetails(
+        vapidConfig.subject,
+        vapidConfig.publicKey,
+        vapidConfig.privateKey
+    );
 }
 
-function writeSubscriptions(list) {
-    fs.writeFileSync(SUBS_FILE, JSON.stringify(list, null, 2), "utf8");
-}
-
-app.get("/", (req, res) => {
+/**
+ * Đọc / Lưu danh sách subscription của các điện thoại và máy tính
+ */
     const subs = readSubscriptions();
     res.json({
         service: "P. Chiết – Đóng Gói Web Push Server",
@@ -87,10 +88,12 @@ app.get("/", (req, res) => {
     });
 });
 
+// Lấy VAPID Public Key cho client đăng ký Web Push
 app.get("/api/vapid-public-key", (req, res) => {
     res.json({ publicKey: vapidConfig.publicKey });
 });
 
+// Đăng ký thiết bị nhận thông báo đẩy
 app.post("/api/subscribe", (req, res) => {
     try {
         const { subscription, roomId, userName, deviceLabel } = req.body || {};
@@ -132,6 +135,7 @@ app.post("/api/subscribe", (req, res) => {
     }
 });
 
+// Hủy đăng ký thiết bị
 app.post("/api/unsubscribe", (req, res) => {
     try {
         const { endpoint } = req.body || {};
@@ -148,6 +152,7 @@ app.post("/api/unsubscribe", (req, res) => {
     }
 });
 
+// Gửi thông báo đẩy tới các thiết bị khi có thay đổi lịch / đơn nghỉ & đổi ca
 app.post("/api/notify", async (req, res) => {
     try {
         const { title, body, roomId, url, tag } = req.body || {};
@@ -181,7 +186,15 @@ app.post("/api/notify", async (req, res) => {
                 }
 
                 try {
-                    await webpush.sendNotification(item.subscription, payload, { TTL: 3600, urgency: "high" });
+                    await webpush.sendNotification(item.subscription, payload, {
+                        TTL: 3600,
+                        urgency: "high",
+                        vapidDetails: {
+                            subject: vapidConfig.subject,
+                            publicKey: vapidConfig.publicKey,
+                            privateKey: vapidConfig.privateKey
+                        }
+                    });
                     sentCount++;
                     activeSubs.push(item);
                 } catch (err) {
@@ -212,6 +225,7 @@ app.post("/api/notify", async (req, res) => {
     }
 });
 
+// Route kiểm tra gửi Push trực tiếp trên trình duyệt: /api/test-push
 app.get("/api/test-push", async (req, res) => {
     try {
         const allSubs = readSubscriptions();
@@ -234,7 +248,15 @@ app.get("/api/test-push", async (req, res) => {
         await Promise.all(
             allSubs.map(async (item) => {
                 try {
-                    await webpush.sendNotification(item.subscription, payload, { TTL: 3600, urgency: "high" });
+                    await webpush.sendNotification(item.subscription, payload, {
+                        TTL: 3600,
+                        urgency: "high",
+                        vapidDetails: {
+                            subject: vapidConfig.subject,
+                            publicKey: vapidConfig.publicKey,
+                            privateKey: vapidConfig.privateKey
+                        }
+                    });
                     sentCount++;
                     activeSubs.push(item);
                 } catch (err) {
