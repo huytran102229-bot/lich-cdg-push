@@ -1,21 +1,37 @@
-<<<<<<< SEARCH
-        const targetRoom = (roomId || "").trim();
-        const allSubs = readSubscriptions();
-        const targets = targetRoom
-            ? allSubs.filter((item) => !item.roomId || item.roomId === targetRoom)
-            : allSubs;
-=======
+// ... existing code ...
+// Gửi thông báo đẩy tới các thiết bị khi có thay đổi lịch / đơn nghỉ & đổi ca
+app.post("/api/notify", async (req, res) => {
+    try {
+        const { title, body, roomId, url, tag } = req.body || {};
+        if (!title && !body) {
+            return res.status(400).json({ ok: false, message: "Thiếu nội dung thông báo." });
+        }
+
         const targetRoom = (roomId || "").trim();
         const allSubs = readSubscriptions();
         const roomMatched = targetRoom
             ? allSubs.filter((item) => !item.roomId || item.roomId === targetRoom)
             : allSubs;
         const targets = roomMatched.length > 0 ? roomMatched : allSubs;
->>>>>>> REPLACE
-<<<<<<< SEARCH
-app.listen(PORT, () => {
-=======
-// Route test nhanh trực tiếp trên trình duyệt: /api/test-push
+
+        const payload = JSON.stringify({
+            title: title || "Cập nhật Lịch Làm Việc P. Chiết – Đóng Gói",
+            body: body || "Có thay đổi mới trên lịch làm việc.",
+            url: url || "/",
+            tag: tag || "pcdg_schedule_push",
+            sentAt: Date.now()
+        });
+
+        let sentCount = 0;
+        const activeSubs = [];
+
+        await Promise.all(
+// ... existing code ...
+        return res.status(500).json({ ok: false, message: "Lỗi máy chủ khi gửi thông báo đẩy." });
+    }
+});
+
+// Route kiểm tra gửi Push trực tiếp trên trình duyệt: /api/test-push
 app.get("/api/test-push", async (req, res) => {
     try {
         const allSubs = readSubscriptions();
@@ -57,4 +73,5 @@ app.get("/api/test-push", async (req, res) => {
 });
 
 app.listen(PORT, () => {
->>>>>>> REPLACE
+    console.log("==========================================================");
+// ... existing code ...
