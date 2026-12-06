@@ -41,7 +41,10 @@ if (!fs.existsSync(DATA_DIR)) {
 function loadOrCreateVapidKeys() {
     const envPub = process.env.VAPID_PUBLIC_KEY;
     const envPriv = process.env.VAPID_PRIVATE_KEY;
-    const subject = process.env.VAPID_SUBJECT || "mailto:admin@chietdonggoi.local";
+    const rawSubject = (process.env.VAPID_SUBJECT || "mailto:admin@chietdonggoi.local").trim();
+    const subject = rawSubject.startsWith("mailto:") || rawSubject.startsWith("https://")
+        ? rawSubject
+        : ("mailto:" + rawSubject);
 
     if (envPub && envPriv) {
         return { publicKey: envPub, privateKey: envPriv, subject };
@@ -107,6 +110,23 @@ app.get("/", (req, res) => {
         subscribedDevices: subs.length,
         timestamp: new Date().toISOString()
     });
+});
+
+// Xem danh sách thiết bị đã đăng ký (ẩn một phần endpoint để bảo mật)
+app.get("/api/devices", (req, res) => {
+    const subs = readSubscriptions();
+    const summary = subs.map((item, idx) => {
+        const ep = (item.subscription && item.subscription.endpoint) || "";
+        const isApple = ep.indexOf("push.apple.com") !== -1;
+        return {
+            index: idx + 1,
+            userName: item.userName || "Thành viên",
+            roomId: item.roomId || "",
+            platform: isApple ? "iOS/Apple" : "Android/Web",
+            updatedAt: item.updatedAt || ""
+        };
+    });
+    res.json({ total: subs.length, devices: summary });
 });
 
 // Lấy VAPID Public Key cho client đăng ký Web Push
@@ -196,6 +216,8 @@ app.post("/api/notify", async (req, res) => {
         });
 
         let sentCount = 0;
+        let failedCount = 0;
+        const errors = [];
         const activeSubs = [];
 
         await Promise.all(
@@ -207,15 +229,28 @@ app.post("/api/notify", async (req, res) => {
                 }
 
                 try {
-                    await webpush.sendNotification(item.subscription, payload);
+                    await webpush.sendNotification(item.subscription, payload, {
+                        TTL: 3600,
+                        urgency: "high"
+                    });
                     sentCount++;
                     activeSubs.push(item);
                 } catch (err) {
+                    const statusCode = err && err.statusCode;
+                    const ep = (item.subscription && item.subscription.endpoint) || "";
+                    const isApple = ep.indexOf("push.apple.com") !== -1;
+                    failedCount++;
+                    errors.push({
+                        userName: item.userName || "Thành viên",
+                        platform: isApple ? "iOS/Apple" : "Android/Web",
+                        statusCode: statusCode || 0,
+                        detail: (err && err.body) || (err && err.message) || "Unknown error"
+                    });
                     // Mã 404 hoặc 410 nghĩa là thiết bị đã gỡ quyền / hết hạn subscription
-                    if (err && (err.statusCode === 404 || err.statusCode === 410)) {
+                    if (statusCode === 404 || statusCode === 410) {
                         console.log("Xóa subscription hết hạn:", item.userName);
                     } else {
-                        console.error("Lỗi gửi push tới", item.userName, err.message || err);
+                        console.error("Lỗi gửi push tới", item.userName, statusCode, err.message || err);
                         activeSubs.push(item);
                     }
                 }
@@ -227,6 +262,8 @@ app.post("/api/notify", async (req, res) => {
         return res.json({
             ok: true,
             sentCount,
+            failedCount,
+            errors,
             remainingDevices: activeSubs.length
         });
     } catch (err) {
