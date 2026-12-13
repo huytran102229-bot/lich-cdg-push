@@ -14,6 +14,13 @@ const DATA_DIR = path.join(__dirname, "data");
 const SUBS_FILE = path.join(DATA_DIR, "subscriptions.json");
 const VAPID_FILE = path.join(DATA_DIR, "vapid.json");
 
+// Danh sách thiết bị được lưu trên Firebase Realtime Database để không mất khi Render khởi động lại.
+// Có thể đặt biến FIREBASE_DB_URL trên Render; nếu không đặt sẽ dùng địa chỉ mặc định bên dưới.
+const FIREBASE_DB_URL = String(
+    process.env.FIREBASE_DB_URL || "https://lich-lam-viec-cdg-default-rtdb.asia-southeast1.firebasedatabase.app"
+).trim().replace(/\/+$/, "");
+const SUBS_URL = FIREBASE_DB_URL + "/pc_dg_push/subscriptions";
+
 app.use(cors());
 app.use(express.json({ limit: "1mb" }));
 
@@ -135,6 +142,12 @@ function loadOrCreateVapidKeys(forceRegenerate = false) {
 
 let vapidConfig = loadOrCreateVapidKeys(false);
 
+// Khóa đang dùng có đúng là khóa đặt trên Render (biến môi trường) không
+function vapidFixed() {
+    const envPub = normalizeVapidKey(process.env.VAPID_PUBLIC_KEY);
+    return Boolean(envPub) && vapidConfig.publicKey === envPub;
+}
+
 function applyVapidDetails(cfg) {
     webpush.setVapidDetails(cfg.subject, cfg.publicKey, cfg.privateKey);
 }
@@ -147,11 +160,20 @@ function rotateVapidConfig() {
 
 applyVapidDetails(vapidConfig);
 
-function readSubscriptions() {
+function subscriptionId(endpoint) {
+    return crypto.createHash("sha1").update(String(endpoint)).digest("hex").slice(0, 24);
+}
+
+async function firebaseRequest(url, options) {
+    const res = await fetch(url, Object.assign({ signal: AbortSignal.timeout(8000) }, options || {}));
+    if (!res.ok) throw new Error("Firebase trả về HTTP " + res.status);
+    return res;
+}
+
+function readLocalSubscriptions() {
     if (!fs.existsSync(SUBS_FILE)) return [];
     try {
-        const raw = fs.readFileSync(SUBS_FILE, "utf8");
-        const parsed = JSON.parse(raw);
+        const parsed = JSON.parse(fs.readFileSync(SUBS_FILE, "utf8"));
         return Array.isArray(parsed) ? parsed : [];
     } catch (err) {
         console.error("Lỗi đọc subscriptions.json:", err.message);
@@ -159,12 +181,56 @@ function readSubscriptions() {
     }
 }
 
-function writeSubscriptions(list) {
+function writeLocalSubscriptions(list) {
     try {
         fs.writeFileSync(SUBS_FILE, JSON.stringify(list, null, 2), "utf8");
     } catch (err) {
         console.error("Lỗi ghi subscriptions.json:", err.message);
     }
+}
+
+// Đọc danh sách thiết bị từ Firebase (lỗi mạng thì dùng bản sao trên đĩa)
+async function readSubscriptions() {
+    try {
+        const res = await firebaseRequest(SUBS_URL + ".json");
+        const data = await res.json();
+        const list = data && typeof data === "object"
+            ? Object.keys(data).map((k) => Object.assign({}, data[k], { _id: k }))
+            : [];
+        writeLocalSubscriptions(list);
+        return list;
+    } catch (err) {
+        console.error("Không đọc được Firebase, dùng bản sao trên đĩa:", err.message);
+        return readLocalSubscriptions();
+    }
+}
+
+async function saveSubscription(entry) {
+    const id = entry._id || subscriptionId(entry.subscription.endpoint);
+    const body = Object.assign({}, entry);
+    delete body._id;
+    await firebaseRequest(SUBS_URL + "/" + id + ".json", {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(body)
+    });
+    return id;
+}
+
+async function removeSubscriptionByEndpoint(endpoint) {
+    await firebaseRequest(SUBS_URL + "/" + subscriptionId(endpoint) + ".json", { method: "DELETE" });
+}
+
+// Ghi lại các thay đổi (số thông báo chưa đọc, thiết bị hết hạn) lên Firebase
+async function persistSubscriptions(keptSubs, removedEndpoints) {
+    writeLocalSubscriptions(keptSubs);
+    const jobs = keptSubs.map((item) =>
+        saveSubscription(item).catch((err) => console.error("Lỗi lưu thiết bị:", err.message))
+    );
+    (removedEndpoints || []).forEach((ep) => {
+        jobs.push(removeSubscriptionByEndpoint(ep).catch((err) => console.error("Lỗi xóa thiết bị:", err.message)));
+    });
+    await Promise.all(jobs);
 }
 
 function getEndpointOrigin(endpoint) {
@@ -229,13 +295,33 @@ async function sendToSubscriptions(items, buildPayloadForItem, cfg) {
     return { sentCount, errors, expiredEndpoints };
 }
 
-app.get("/", (req, res) => {
-    const subs = readSubscriptions();
+app.get("/", async (req, res) => {
+    const subs = await readSubscriptions();
     res.json({
         service: "P. Chiết – Đóng Gói Web Push Server",
+        version: "1.1.0",
         status: "running",
         subscribedDevices: subs.length,
         vapidSubject: vapidConfig.subject,
+        vapidKeySource: vapidFixed() ? "Biến môi trường Render (cố định)" : "Tự tạo (sẽ đổi khi khởi động lại — hãy đặt VAPID_PUBLIC_KEY / VAPID_PRIVATE_KEY)",
+        timestamp: new Date().toISOString()
+    });
+});
+
+// Kiểm tra nhanh kết nối Firebase (dùng để giữ server luôn thức bằng UptimeRobot hoặc tự kiểm tra)
+app.get("/healthz", async (req, res) => {
+    let firebase = false, detail = "";
+    try {
+        await firebaseRequest(SUBS_URL + ".json?shallow=true");
+        firebase = true;
+    } catch (err) {
+        detail = err.message;
+    }
+    res.status(firebase ? 200 : 503).json({
+        ok: firebase,
+        firebase,
+        detail,
+        vapidFixed: vapidFixed(),
         timestamp: new Date().toISOString()
     });
 });
@@ -246,6 +332,12 @@ app.get("/api/vapid-public-key", (req, res) => {
 });
 
 app.get("/api/reset-vapid", (req, res) => {
+    if (vapidFixed()) {
+        return res.status(403).json({
+            ok: false,
+            message: "Khóa VAPID đang được đặt cố định bằng biến môi trường trên Render nên không thể đổi từ đây."
+        });
+    }
     try {
         const fresh = rotateVapidConfig();
         return res.json({
@@ -258,14 +350,14 @@ app.get("/api/reset-vapid", (req, res) => {
     }
 });
 
-app.post("/api/subscribe", (req, res) => {
+app.post("/api/subscribe", async (req, res) => {
     try {
         const { subscription, roomId, userName, deviceLabel } = req.body || {};
         if (!subscription || !subscription.endpoint || !subscription.keys) {
             return res.status(400).json({ ok: false, message: "Subscription không hợp lệ." });
         }
 
-        const subs = readSubscriptions();
+        const subs = await readSubscriptions();
         const entry = {
             subscription,
             roomId: String(roomId || "p-chiet-dong-goi-main").trim(),
@@ -280,12 +372,14 @@ app.post("/api/subscribe", (req, res) => {
         );
         if (idx !== -1) {
             entry.unreadPushCount = Number(subs[idx].unreadPushCount) || 0;
+            entry._id = subs[idx]._id;
             subs[idx] = entry;
         } else {
             subs.push(entry);
         }
 
-        writeSubscriptions(subs);
+        await saveSubscription(entry);
+        writeLocalSubscriptions(subs);
         return res.json({
             ok: true,
             message: "Đã đăng ký nhận thông báo đẩy thành công.",
@@ -298,11 +392,12 @@ app.post("/api/subscribe", (req, res) => {
 });
 
 // Đặt lại số thông báo chưa đọc trên icon app về 0 khi người dùng mở app
-app.post("/api/clear-badge", (req, res) => {
+app.post("/api/clear-badge", async (req, res) => {
     try {
         const { endpoint, roomId } = req.body || {};
-        const subs = readSubscriptions();
+        const subs = await readSubscriptions();
         let changed = false;
+        const changedItems = [];
 
         subs.forEach((item) => {
             if (!item) return;
@@ -311,26 +406,33 @@ app.post("/api/clear-badge", (req, res) => {
             if (matchEndpoint || matchRoom) {
                 item.unreadPushCount = 0;
                 changed = true;
+                changedItems.push(item);
             }
         });
 
-        if (changed) writeSubscriptions(subs);
+        if (changed) {
+            await Promise.all(changedItems.map((item) =>
+                saveSubscription(item).catch((err) => console.error("Lỗi lưu thiết bị:", err.message))
+            ));
+            writeLocalSubscriptions(subs);
+        }
         return res.json({ ok: true, unreadPushCount: 0 });
     } catch (err) {
         return res.status(500).json({ ok: false });
     }
 });
 
-app.post("/api/unsubscribe", (req, res) => {
+app.post("/api/unsubscribe", async (req, res) => {
     try {
         const { endpoint } = req.body || {};
         if (!endpoint) {
             return res.status(400).json({ ok: false, message: "Thiếu endpoint." });
         }
-        const subs = readSubscriptions().filter(
+        const subs = (await readSubscriptions()).filter(
             (item) => !(item && item.subscription && item.subscription.endpoint === endpoint)
         );
-        writeSubscriptions(subs);
+        await removeSubscriptionByEndpoint(endpoint);
+        writeLocalSubscriptions(subs);
         return res.json({ ok: true, totalDevices: subs.length });
     } catch (err) {
         return res.status(500).json({ ok: false, message: "Lỗi hủy đăng ký." });
@@ -345,7 +447,7 @@ app.post("/api/notify", async (req, res) => {
         }
 
         applyVapidDetails(vapidConfig);
-        const allSubs = readSubscriptions();
+        const allSubs = await readSubscriptions();
         const targetRoom = String(roomId || "").trim();
         const targetSet = new Set(
             targetRoom
@@ -374,7 +476,7 @@ app.post("/api/notify", async (req, res) => {
         const keptSubs = allSubs.filter(
             (item) => !(item && item.subscription && batch.expiredEndpoints.has(item.subscription.endpoint))
         );
-        writeSubscriptions(keptSubs);
+        await persistSubscriptions(keptSubs, Array.from(batch.expiredEndpoints));
 
         return res.json({
             ok: true,
@@ -391,7 +493,7 @@ app.post("/api/notify", async (req, res) => {
 app.get("/api/test-push", async (req, res) => {
     try {
         applyVapidDetails(vapidConfig);
-        const allSubs = readSubscriptions();
+        const allSubs = await readSubscriptions();
         if (!allSubs.length) {
             return res.json({
                 ok: false,
@@ -419,7 +521,7 @@ app.get("/api/test-push", async (req, res) => {
         const keptSubs = allSubs.filter(
             (item) => !(item && item.subscription && batch.expiredEndpoints.has(item.subscription.endpoint))
         );
-        writeSubscriptions(keptSubs);
+        await persistSubscriptions(keptSubs, Array.from(batch.expiredEndpoints));
 
         return res.json({
             ok: true,
